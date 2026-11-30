@@ -8,9 +8,13 @@
  *             talks to a local Ollama (BRAIN_OLLAMA_BASE_URL, default
  *             http://localhost:11434). This is what lets semantic search run
  *             with no API key at all.
+ *   - litellm OpenAI-compatible local gateway (e.g. LiteLLM) → chunks_litellm
+ *             (1024d for the bundled pplx-embed-context-v1-0.6b model). Needs
+ *             BRAIN_LITELLM_API_KEY; base URL via BRAIN_LITELLM_BASE_URL
+ *             (default http://127.0.0.1:8080), model via BRAIN_LITELLM_EMBED_MODEL.
  *
  * Selection (getEmbeddingProvider):
- *   - BRAIN_EMBED_PROVIDER="openai"|"ollama" forces a provider, else auto:
+ *   - BRAIN_EMBED_PROVIDER="openai"|"ollama"|"litellm" forces a provider, else auto:
  *     OpenAI when a key is present, otherwise Ollama when a base URL is
  *     configured, otherwise none.
  *   - When no provider resolves, embedQuery returns undefined and callers fall
@@ -27,7 +31,16 @@ const OLLAMA_DIM = 768;
 const OLLAMA_TABLE = "chunks_ollama_nomic";
 const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434";
 
-export type EmbeddingProviderName = "openai" | "ollama";
+// OpenAI-compatible local gateway (LiteLLM). Serves POST /v1/embeddings with a
+// model of our choosing. The vector dimension + table are fixed to match the
+// bundled pplx-embed-context-v1-0.6b model (1024d); see migration
+// 20261130000054_chunks_litellm.sql. Select with BRAIN_EMBED_PROVIDER=litellm.
+const LITELLM_DIM = 1024;
+const LITELLM_TABLE = "chunks_litellm";
+const DEFAULT_LITELLM_BASE_URL = "http://127.0.0.1:8080";
+const DEFAULT_LITELLM_EMBED_MODEL = "perplexity-ai/pplx-embed-context-v1-0.6b";
+
+export type EmbeddingProviderName = "openai" | "ollama" | "litellm";
 
 export interface EmbeddingProvider {
   name: EmbeddingProviderName;
@@ -56,6 +69,13 @@ export function getEmbeddingProvider(): EmbeddingProvider | null {
   }
   if (explicit === "openai") {
     return openaiKey ? makeOpenAIProvider(openaiKey) : null;
+  }
+  if (explicit === "litellm") {
+    const litellmKey = process.env.BRAIN_LITELLM_API_KEY;
+    const litellmBase = (process.env.BRAIN_LITELLM_BASE_URL ?? "").replace(/\/$/, "");
+    return litellmKey
+      ? makeLitellmProvider(litellmBase || DEFAULT_LITELLM_BASE_URL, litellmKey)
+      : null;
   }
 
   // Auto: prefer OpenAI when keyed, else keyless Ollama when configured.
@@ -152,6 +172,47 @@ function makeOpenAIProvider(apiKey: string): EmbeddingProvider {
         return out;
       } catch (err) {
         console.error("[embed] OpenAI fetch failed:", err);
+        return texts.map(() => undefined);
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// LiteLLM provider (OpenAI-compatible local gateway)
+// ---------------------------------------------------------------------------
+
+function makeLitellmProvider(baseUrl: string, apiKey: string): EmbeddingProvider {
+  const model = process.env.BRAIN_LITELLM_EMBED_MODEL ?? DEFAULT_LITELLM_EMBED_MODEL;
+  const url = `${baseUrl}/v1/embeddings`;
+  return {
+    name: "litellm",
+    dimension: LITELLM_DIM,
+    table: LITELLM_TABLE,
+    async embed(texts: string[]): Promise<(number[] | undefined)[]> {
+      if (texts.length === 0) return [];
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({ model, input: texts }),
+        });
+        if (!res.ok) {
+          const err = await res.text().catch(() => res.statusText);
+          console.error(`[embed] LiteLLM error ${res.status}: ${err}`);
+          return texts.map(() => undefined);
+        }
+        const json = (await res.json()) as {
+          data: Array<{ index: number; embedding: number[] }>;
+        };
+        const out: (number[] | undefined)[] = texts.map(() => undefined);
+        for (const item of json.data) out[item.index] = item.embedding;
+        return out;
+      } catch (err) {
+        console.error("[embed] LiteLLM fetch failed:", err);
         return texts.map(() => undefined);
       }
     },
